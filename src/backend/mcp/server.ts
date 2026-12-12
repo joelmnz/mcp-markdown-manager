@@ -1,16 +1,10 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { randomUUID } from 'crypto';
-import {
-  convertBunRequestToNode,
-  createNodeResponse,
-  convertNodeResponseToBun,
-  handleTransportRequest
-} from './utils.ts';
 import { toolHandlers } from './handlers.ts';
 import { loggingService, LogLevel, LogCategory } from '../services/logging.ts';
 import { logSecurityEvent } from './validation.ts';
@@ -21,7 +15,7 @@ import { validateAccessToken, getTokenNameById, type TokenScope } from '../servi
 
 
 type McpSessionEntry = {
-  transport: StreamableHTTPServerTransport;
+  transport: WebStandardStreamableHTTPServerTransport;
   token: string;
   scope: TokenScope;
   tokenId?: number;
@@ -38,7 +32,6 @@ const SEMANTIC_SEARCH_ENABLED = process.env.SEMANTIC_SEARCH_ENABLED?.toLowerCase
 const MCP_MULTI_SEARCH_LIMIT = parseEnvInt(process.env.MCP_MULTI_SEARCH_LIMIT, 10, 'MCP_MULTI_SEARCH_LIMIT');
 
 const MCP_SESSION_IDLE_MS = parseEnvInt(process.env.MCP_SESSION_IDLE_MS, 900000, 'MCP_SESSION_IDLE_MS'); // 15m
-const MCP_SSE_HEADERS_TIMEOUT_MS = parseEnvInt(process.env.MCP_SSE_HEADERS_TIMEOUT_MS, 30000, 'MCP_SSE_HEADERS_TIMEOUT_MS'); // 30s
 const MCP_SESSION_TTL_MS = parseEnvInt(process.env.MCP_SESSION_TTL_MS, 3600000, 'MCP_SESSION_TTL_MS'); // 1h
 const MCP_MAX_SESSIONS_TOTAL = parseEnvInt(process.env.MCP_MAX_SESSIONS_TOTAL, 200, 'MCP_MAX_SESSIONS_TOTAL');
 const MCP_MAX_SESSIONS_PER_IP = parseEnvInt(process.env.MCP_MAX_SESSIONS_PER_IP, 50, 'MCP_MAX_SESSIONS_PER_IP');
@@ -143,6 +136,14 @@ function enforceSessionLimits(ip: string, token: string): Response | null {
 function getSessionId(request: Request): string | null {
   const url = new URL(request.url);
   return request.headers.get('mcp-session-id') || url.searchParams.get('sessionId');
+}
+
+// POST bodies have already been consumed; only copy metadata, never the body.
+// A query session ID is promoted only after the caller has authorized it.
+function transportRequest(request: Request, sessionId?: string): Request {
+  const headers = new Headers(request.headers);
+  if (sessionId) headers.set('mcp-session-id', sessionId);
+  return new Request(request.url, { method: request.method, headers, signal: request.signal });
 }
 
 // Create MCP-specific rate limiter with session-based key generation
@@ -476,7 +477,39 @@ export async function handleMCPPostRequest(request: Request): Promise<Response> 
 
   let body: any;
   try {
-    body = await request.json();
+    // Bound actual bytes as well as Content-Length; parsedBody bypasses the SDK's body reader.
+    const reader = request.body?.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    if (reader) {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+          if (size > MCP_MAX_REQUEST_SIZE_BYTES) {
+            void reader.cancel().catch((error: unknown) => {
+              loggingService.log(LogLevel.ERROR, LogCategory.ERROR_HANDLING, 'Failed to cancel oversized MCP request', {
+                error: error instanceof Error ? error : new Error(String(error)),
+              });
+            });
+            return new Response(JSON.stringify({ error: 'Request too large', maxSize: MCP_MAX_REQUEST_SIZE_BYTES, receivedSize: size }), {
+              status: 413, headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    body = JSON.parse(new TextDecoder().decode(bytes));
     const sessionId = getSessionId(request);
 
     if (isInitializeRequest(body)) {
@@ -487,7 +520,7 @@ export async function handleMCPPostRequest(request: Request): Promise<Response> 
       if (limitResponse) return limitResponse;
 
       const newSessionId = randomUUID();
-      const transport = new StreamableHTTPServerTransport({
+      const transport = new WebStandardStreamableHTTPServerTransport({
         sessionIdGenerator: () => newSessionId,
       });
 
@@ -509,14 +542,24 @@ export async function handleMCPPostRequest(request: Request): Promise<Response> 
         delete sessions[newSessionId];
       };
 
-      const server = createConfiguredMCPServer(tokenScope, tokenName);
-      await server.connect(transport);
-
-      loggingService.log(LogLevel.INFO, LogCategory.TASK_LIFECYCLE, `New MCP session initialized: ${newSessionId}`, {
-        metadata: { ip, userAgent, sessionId: newSessionId }
-      });
-
-      return handleTransportRequest(transport, request, body, newSessionId);
+      try {
+        const server = createConfiguredMCPServer(tokenScope, tokenName);
+        await server.connect(transport);
+        const response = await transport.handleRequest(transportRequest(request), { parsedBody: body });
+        if (!response.ok) {
+          delete sessions[newSessionId];
+          await transport.close();
+        } else {
+          loggingService.log(LogLevel.INFO, LogCategory.TASK_LIFECYCLE, `New MCP session initialized: ${newSessionId}`, {
+            metadata: { ip, userAgent, sessionId: newSessionId }
+          });
+        }
+        return response;
+      } catch (error) {
+        delete sessions[newSessionId];
+        await transport.close();
+        throw error;
+      }
     }
 
     const authorized = await getAuthorizedSession(request, sessionId);
@@ -529,7 +572,7 @@ export async function handleMCPPostRequest(request: Request): Promise<Response> 
     if (rateLimitCheck) return rateLimitCheck;
 
     entry.lastSeenAtMs = nowMs;
-    return handleTransportRequest(entry.transport, request, body, sessionId ?? undefined);
+    return await entry.transport.handleRequest(transportRequest(request, authorized.sessionId), { parsedBody: body });
 
   } catch (error) {
     loggingService.log(LogLevel.ERROR, LogCategory.ERROR_HANDLING, 'MCP POST error', { error: error instanceof Error ? error : new Error(String(error)) });
@@ -556,126 +599,26 @@ export async function handleMCPGetRequest(request: Request): Promise<Response> {
 
   entry.lastSeenAtMs = nowMs;
 
-  const nodeReq = await convertBunRequestToNode(request);
-  let controller: ReadableStreamDefaultController;
-  let nodeRes: any;
-
-  const stream = new ReadableStream({
-    start(c) { controller = c; },
-    cancel() { if (nodeRes) nodeRes.emit('close'); }
-  });
-
-  let resolveHeaders: (headers: Headers) => void;
-  let rejectHeaders: (reason?: any) => void;
-  const headersPromise = new Promise<Headers>((resolve, reject) => {
-    resolveHeaders = resolve;
-    rejectHeaders = reject;
-  });
-
-  let headersResolved = false;
-
-  let timeoutId: Timer;
-  const resolveHeadersSafely = (headers: Headers) => {
-    if (headersResolved) return;
-    headersResolved = true;
-    clearTimeout(timeoutId);
-    resolveHeaders(headers);
-  };
-
-  const rejectHeadersSafely = (reason?: any) => {
-    if (headersResolved) return;
-    headersResolved = true;
-    clearTimeout(timeoutId);
-    rejectHeaders(reason);
-  };
-
-  // Add timeout to prevent indefinite hanging if headers are never written
-  timeoutId = setTimeout(() => {
-    rejectHeadersSafely(new Error('Timeout waiting for response headers'));
-  }, MCP_SSE_HEADERS_TIMEOUT_MS);
-
-  nodeRes = createNodeResponse({
-    onWrite: (chunk) => {
-      const data = typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk;
-      controller.enqueue(data);
-    },
-    onEnd: (_data, headersObj) => {
-      // If headers were never written but end is called, resolve with accumulated or default headers
-      if (!headersResolved) {
-        const responseHeaders = new Headers();
-        if (headersObj) {
-          Object.entries(headersObj).forEach(([key, value]) => {
-            if (Array.isArray(value)) value.forEach(v => responseHeaders.append(key, v));
-            else if (value) responseHeaders.set(key, value as string);
-          });
-        }
-
-        // Apply defaults if they weren't set via setHeader
-        if (!responseHeaders.has('Content-Type')) {
-          responseHeaders.set('Content-Type', 'text/event-stream');
-        }
-        if (!responseHeaders.has('Cache-Control')) {
-          responseHeaders.set('Cache-Control', 'no-cache');
-        }
-        if (!responseHeaders.has('Connection')) {
-          responseHeaders.set('Connection', 'keep-alive');
-        }
-
-        resolveHeadersSafely(responseHeaders);
-      }
-      try {
-        controller.close();
-      } catch (e) {
-        if (process.env.NODE_ENV !== 'production') {
-          console.warn('Failed to close SSE controller:', e);
-        }
-      }
-    },
-    onWriteHead: (_code, headersObj) => {
-      const responseHeaders = new Headers();
-      if (headersObj) {
-        Object.entries(headersObj).forEach(([key, value]) => {
-          if (Array.isArray(value)) value.forEach(v => responseHeaders.append(key, v));
-          else if (value) responseHeaders.set(key, value as string);
-        });
-      }
-      resolveHeadersSafely(responseHeaders);
-    },
-    onFlushHeaders: (headersObj) => {
-      const responseHeaders = new Headers();
-      if (headersObj) {
-        Object.entries(headersObj).forEach(([key, value]) => {
-          if (Array.isArray(value)) value.forEach(v => responseHeaders.append(key, v));
-          else if (value) responseHeaders.set(key, value as string);
-        });
-      }
-      resolveHeadersSafely(responseHeaders);
-    }
-  });
-
-  entry.transport.handleRequest(nodeReq, nodeRes).catch((error: unknown) => {
-    loggingService.log(LogLevel.ERROR, LogCategory.ERROR_HANDLING, `SSE Stream error for session ${sessionId}`, {
-      error: error instanceof Error ? error : new Error(String(error)),
-      metadata: { sessionId }
-    });
-    rejectHeadersSafely(error);
-    try { controller.error(error); } catch (e) { }
-  });
-
   try {
-    const headers = await headersPromise;
-    return new Response(stream, { status: 200, headers });
+    const response = await entry.transport.handleRequest(transportRequest(request, authorized.sessionId));
+    if (response.ok && response.body && response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() === 'text/event-stream') {
+      // Bun may not flush headers until the idle SDK stream emits its first bytes.
+      const connected = new TransformStream<Uint8Array, Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(': connected\n\n'));
+        },
+      });
+      return new Response(response.body.pipeThrough(connected), {
+        status: response.status, statusText: response.statusText, headers: response.headers,
+      });
+    }
+    return response;
   } catch (error) {
-    const errorObj = error instanceof Error ? error : new Error(String(error));
-    loggingService.log(
-      LogLevel.ERROR,
-      LogCategory.ERROR_HANDLING,
-      `Failed to establish SSE stream for session ${sessionId}`,
-      { error: errorObj, metadata: { sessionId } }
-    );
+    loggingService.log(LogLevel.ERROR, LogCategory.ERROR_HANDLING, `Failed to establish SSE stream for session ${sessionId}`, {
+      error: error instanceof Error ? error : new Error(String(error)), metadata: { sessionId }
+    });
     return new Response(JSON.stringify({ error: 'Internal Server Error' }), {
-      status: 500,
-      headers: { 'Content-Type': 'application/json' },
+      status: 500, headers: { 'Content-Type': 'application/json' },
     });
   }
 }
@@ -696,12 +639,11 @@ export async function handleMCPDeleteRequest(request: Request): Promise<Response
 
   entry.lastSeenAtMs = nowMs;
 
-  const nodeReq = await convertBunRequestToNode(request);
-  const nodeRes = createNodeResponse();
-  await entry.transport.handleRequest(nodeReq, nodeRes);
-
-  loggingService.log(LogLevel.INFO, LogCategory.TASK_LIFECYCLE, `MCP session terminated: ${sessionId}`, {
-    metadata: { sessionId }
-  });
-  return convertNodeResponseToBun(nodeRes, sessionId ?? undefined);
+  const response = await entry.transport.handleRequest(transportRequest(request, authorized.sessionId));
+  if (response.ok) {
+    loggingService.log(LogLevel.INFO, LogCategory.TASK_LIFECYCLE, `MCP session terminated: ${sessionId}`, {
+      metadata: { sessionId }
+    });
+  }
+  return response;
 }
